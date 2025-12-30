@@ -6,7 +6,7 @@ import torch.nn.functional as F
 
 from .channel_mlp import ChannelMLP
 from .complex import CGELU, ctanh, ComplexValued
-from .normalization_layers import AdaIN, InstanceNorm, BatchNorm
+from .normalization_layers import AdaIN, InstanceNorm, BatchNorm, TCNorm
 from .skip_connections import skip_connection
 from .spectral_convolution import SpectralConv
 from ..utils import validate_scaling_factor
@@ -17,8 +17,8 @@ Number = Union[int, float]
 
 class FNOBlocks(nn.Module):
     """FNOBlocks implements a sequence of Fourier layers.
-    
-    The Fourier layers are first described in [1]_, and the exact implementation details 
+
+    The Fourier layers are first described in [1]_, and the exact implementation details
     of the Fourier layer architecture are discussed in [2]_.
 
     Parameters
@@ -49,7 +49,7 @@ class FNOBlocks(nn.Module):
         Nonlinear activation function to use between layers, by default F.gelu
     stabilizer : Literal["tanh"], optional
         Stabilizing module to use between certain layers. Options: "tanh", None, by default None
-    norm : Literal["ada_in", "group_norm", "instance_norm", "batch_norm"], optional
+    norm : Literal["ada_in", "group_norm", "instance_norm", "batch_norm", "tc_identity", "tc_batch_norm"], optional
         Normalization layer to use. Options: "ada_in", "group_norm", "instance_norm", "batch_norm", None, by default None
     ada_in_features : int, optional
         Number of features for adaptive instance norm above, by default None
@@ -128,9 +128,9 @@ class FNOBlocks(nn.Module):
         self._n_modes = n_modes
         self.n_dim = len(n_modes)
 
-        self.resolution_scaling_factor: Union[
-            None, List[List[float]]
-        ] = validate_scaling_factor(resolution_scaling_factor, self.n_dim, n_layers)
+        self.resolution_scaling_factor: Union[None, List[List[float]]] = (
+            validate_scaling_factor(resolution_scaling_factor, self.n_dim, n_layers)
+        )
 
         self.max_n_modes = max_n_modes
         self.fno_block_precision = fno_block_precision
@@ -205,7 +205,9 @@ class FNOBlocks(nn.Module):
                 [
                     ChannelMLP(
                         in_channels=self.out_channels,
-                        hidden_channels=round(self.out_channels * channel_mlp_expansion),
+                        hidden_channels=round(
+                            self.out_channels * channel_mlp_expansion
+                        ),
                         dropout=channel_mlp_dropout,
                         n_dim=self.n_dim,
                     )
@@ -239,6 +241,13 @@ class FNOBlocks(nn.Module):
         self.n_norms = 2
         if norm is None:
             self.norm = None
+        if norm == "tc_identity":
+            self.norm = nn.ModuleList(
+                [
+                    TCNorm(in_channels, nn.Identity())
+                    for _ in range(n_layers * self.n_norms)
+                ]
+            )
         elif norm == "instance_norm":
             self.norm = nn.ModuleList(
                 [InstanceNorm() for _ in range(n_layers * self.n_norms)]
@@ -259,6 +268,17 @@ class FNOBlocks(nn.Module):
                 ]
             )
 
+        elif norm == "tc_batch_norm":
+            self.norm = nn.ModuleList(
+                [
+                    TCNorm(
+                        in_channels,
+                        BatchNorm(n_dim=self.n_dim, num_features=out_channels),
+                    )
+                    for _ in range(n_layers * self.n_norms)
+                ]
+            )
+
         elif norm == "ada_in":
             self.norm = nn.ModuleList(
                 [
@@ -269,7 +289,7 @@ class FNOBlocks(nn.Module):
         else:
             raise ValueError(
                 f"Got norm={norm} but expected None or one of "
-                "[instance_norm, group_norm, batch_norm, ada_in]"
+                "[instance_norm, group_norm, batch_norm, ada_in, tc_identity, tc_batch_norm]"
             )
 
         if self.complex_data and self.norm is not None:
@@ -292,20 +312,24 @@ class FNOBlocks(nn.Module):
                 for norm, embedding in zip(self.norm, embeddings):
                     norm.set_embedding(embedding)
 
-    def forward(self, x, index=0, output_shape=None):
+    def forward(self, x, time, index=0, output_shape=None):
         if self.preactivation:
-            return self.forward_with_preactivation(x, index, output_shape)
+            return self.forward_with_preactivation(x, time, index, output_shape)
         else:
-            return self.forward_with_postactivation(x, index, output_shape)
+            return self.forward_with_postactivation(x, time, index, output_shape)
 
-    def forward_with_postactivation(self, x, index=0, output_shape=None):
+    def forward_with_postactivation(self, x, time, index=0, output_shape=None):
         if self.fno_skips is not None:
             x_skip_fno = self.fno_skips[index](x)
-            x_skip_fno = self.convs[index].transform(x_skip_fno, output_shape=output_shape)
+            x_skip_fno = self.convs[index].transform(
+                x_skip_fno, output_shape=output_shape
+            )
 
         if self.use_channel_mlp and self.channel_mlp_skips is not None:
             x_skip_channel_mlp = self.channel_mlp_skips[index](x)
-            x_skip_channel_mlp = self.convs[index].transform(x_skip_channel_mlp, output_shape=output_shape)
+            x_skip_channel_mlp = self.convs[index].transform(
+                x_skip_channel_mlp, output_shape=output_shape
+            )
 
         if self.stabilizer == "tanh":
             if self.complex_data:
@@ -315,8 +339,10 @@ class FNOBlocks(nn.Module):
 
         x_fno = self.convs[index](x, output_shape=output_shape)
 
-        if self.norm is not None:
-            x_fno = self.norm[self.n_norms * index](x_fno)
+        if self.norm in ["ada_in", "group_norm", "instance_norm", "batch_norm"]:
+            x_fno = self.norm[self.n_norms * index + 1](x_fno)
+        if self.norm in ["tc_identity", "tc_batch_norm"]:
+            x_fno = self.norm[self.n_norms * index + 1](x_fno, time)
 
         x = x_fno + x_skip_fno if self.fno_skips is not None else x_fno
 
@@ -329,29 +355,37 @@ class FNOBlocks(nn.Module):
             else:
                 x = self.channel_mlp[index](x)
 
-        if self.norm is not None:
+        if self.norm in ["ada_in", "group_norm", "instance_norm", "batch_norm"]:
             x = self.norm[self.n_norms * index + 1](x)
+        if self.norm in ["tc_identity", "tc_batch_norm"]:
+            x = self.norm[self.n_norms * index + 1](x, time)
 
         if index < (self.n_layers - 1):
             x = self.non_linearity(x)
 
         return x
 
-    def forward_with_preactivation(self, x, index=0, output_shape=None):
+    def forward_with_preactivation(self, x, time, index=0, output_shape=None):
         # Apply non-linear activation (and norm)
         # before this block's convolution/forward pass:
         x = self.non_linearity(x)
 
-        if self.norm is not None:
-            x = self.norm[self.n_norms * index](x)
+        if self.norm in ["ada_in", "group_norm", "instance_norm", "batch_norm"]:
+            x = self.norm[self.n_norms * index + 1](x)
+        if self.norm in ["tc_identity", "tc_batch_norm"]:
+            x = self.norm[self.n_norms * index + 1](x, time)
 
         if self.fno_skips is not None:
             x_skip_fno = self.fno_skips[index](x)
-            x_skip_fno = self.convs[index].transform(x_skip_fno, output_shape=output_shape)
+            x_skip_fno = self.convs[index].transform(
+                x_skip_fno, output_shape=output_shape
+            )
 
         if self.use_channel_mlp and self.channel_mlp_skips is not None:
             x_skip_channel_mlp = self.channel_mlp_skips[index](x)
-            x_skip_channel_mlp = self.convs[index].transform(x_skip_channel_mlp, output_shape=output_shape)
+            x_skip_channel_mlp = self.convs[index].transform(
+                x_skip_channel_mlp, output_shape=output_shape
+            )
 
         if self.stabilizer == "tanh":
             if self.complex_data:
@@ -366,8 +400,10 @@ class FNOBlocks(nn.Module):
         if index < (self.n_layers - 1):
             x = self.non_linearity(x)
 
-        if self.norm is not None:
+        if self.norm in ["ada_in", "group_norm", "instance_norm", "batch_norm"]:
             x = self.norm[self.n_norms * index + 1](x)
+        if self.norm in ["tc_identity", "tc_batch_norm"]:
+            x = self.norm[self.n_norms * index + 1](x, time)
 
         if self.use_channel_mlp:
             if self.channel_mlp_skips is not None:
@@ -418,5 +454,5 @@ class SubModule(nn.Module):
         self.main_module = main_module
         self.indices = indices
 
-    def forward(self, x):
-        return self.main_module.forward(x, self.indices)
+    def forward(self, x, time):
+        return self.main_module.forward(x, time, self.indices)
