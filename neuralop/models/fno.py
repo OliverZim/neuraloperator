@@ -73,7 +73,7 @@ class FNO(BaseModel, name="FNO"):
         Default: "grid"
     non_linearity : nn.Module, optional
         Non-Linear activation function module to use. Default: F.gelu
-    norm : Literal["ada_in", "group_norm", "instance_norm"], optional
+    norm : Literal["ada_in", "group_norm", "instance_norm", "batch_norm", "tc_identity", "tc_batch_norm"], optional
         Normalization layer to use. Options: "ada_in", "group_norm", "instance_norm", None. Default: None
     complex_data : bool, optional
         Whether the data is complex-valued. If True, initializes complex-valued modules. Default: False
@@ -172,7 +172,7 @@ class FNO(BaseModel, name="FNO"):
         projection_channel_ratio: Number = 2,
         positional_embedding: Union[str, nn.Module] = "grid",
         non_linearity: nn.Module = F.gelu,
-        norm: Literal["ada_in", "group_norm", "instance_norm"] = None,
+        norm: Literal["ada_in", "group_norm", "instance_norm", "batch_norm", "tc_identity", "tc_batch_norm"] = None,
         complex_data: bool = False,
         use_channel_mlp: bool = True,
         channel_mlp_dropout: float = 0,
@@ -326,7 +326,7 @@ class FNO(BaseModel, name="FNO"):
         if self.complex_data:
             self.projection = ComplexValued(self.projection)
 
-    def forward(self, x, output_shape=None, **kwargs):
+    def forward(self, x, time, output_shape=None, **kwargs):
         """FNO's forward pass
 
         1. Applies optional positional encoding
@@ -378,7 +378,7 @@ class FNO(BaseModel, name="FNO"):
             x = self.domain_padding.pad(x)
 
         for layer_idx in range(self.n_layers):
-            x = self.fno_blocks(x, layer_idx, output_shape=output_shape[layer_idx])
+            x = self.fno_blocks(x, time, layer_idx, output_shape=output_shape[layer_idx])
 
         if self.domain_padding is not None:
             x = self.domain_padding.unpad(x)

@@ -163,3 +163,28 @@ class BatchNorm(nn.Module):
 
         assert x.shape == size
         return x
+
+
+class TCNorm(nn.Module):
+    def __init__(self, channels, norm):
+        super(TCNorm, self).__init__()
+        self.channels = channels
+
+        self.inp2scale = nn.Linear(in_features=1, out_features=channels, bias=True)
+        self.inp2bias = nn.Linear(in_features=1, out_features=channels, bias=True)
+
+        self.inp2scale.weight.data.fill_(0)
+        self.inp2scale.bias.data.fill_(0)
+        self.inp2bias.weight.data.fill_(0)
+        self.inp2bias.bias.data.fill_(0)
+        self.norm = norm
+
+    def forward(self, x, time):
+        x = self.norm(x)
+        time = time.reshape(-1, 1).type_as(x)
+        scale = self.inp2scale(time)
+        bias = self.inp2bias(time)
+        scale = scale.unsqueeze(2).expand_as(x)
+        bias = bias.unsqueeze(2).expand_as(x)
+
+        return x * (1.0 + scale) + bias
